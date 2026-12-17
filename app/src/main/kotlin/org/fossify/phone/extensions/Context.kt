@@ -9,8 +9,8 @@ import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
 import android.os.PowerManager
+import android.provider.ContactsContract
 import android.telecom.TelecomManager
-import org.fossify.commons.extensions.launchActivityIntent
 import org.fossify.commons.extensions.telecomManager
 import org.fossify.commons.helpers.KEY_PHONE
 import org.fossify.commons.helpers.ensureBackgroundThread
@@ -88,10 +88,15 @@ fun Context.launchAccountsConfiguration() {
 }
 
 fun Activity.startAddContactIntent(phoneNumber: String) {
-    Intent().apply {
-        action = Intent.ACTION_INSERT_OR_EDIT
-        type = "vnd.android.cursor.item/contact"
-        putExtra(KEY_PHONE, phoneNumber)
-        launchActivityIntent(this)
-    }
+    val candidates = listOf(
+        Intent(Intent.ACTION_INSERT_OR_EDIT).apply {
+            type = ContactsContract.Contacts.CONTENT_ITEM_TYPE
+            putExtra(KEY_PHONE, phoneNumber)
+        },
+        Intent(ContactsContract.Intents.Insert.ACTION).apply {
+            type = ContactsContract.RawContacts.CONTENT_TYPE
+            putExtra(ContactsContract.Intents.Insert.PHONE, phoneNumber)
+        }
+    )
+    launchContactEditorIntent(candidates)
 }

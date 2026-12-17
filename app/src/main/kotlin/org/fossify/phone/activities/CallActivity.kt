@@ -22,7 +22,6 @@ import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
 import androidx.core.content.res.ResourcesCompat
-import androidx.core.os.postDelayed
 import androidx.core.view.children
 import androidx.core.view.setPadding
 import androidx.core.view.updatePadding
@@ -38,8 +37,11 @@ import org.fossify.phone.extensions.*
 import org.fossify.phone.helpers.*
 import org.fossify.phone.models.AudioRoute
 import org.fossify.phone.models.CallContact
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
+
+private const val END_CALL_FINISH_DELAY_MS = 3000L
 
 class CallActivity : SimpleActivity() {
     companion object {
@@ -56,11 +58,15 @@ class CallActivity : SimpleActivity() {
     private var isMicrophoneOff = false
     private var isCallEnded = false
     private var isPhoneAccountPickerShown = false
+    private var displayedCall: Call? = null
     private var callContact: CallContact? = null
     private var proximityWakeLock: PowerManager.WakeLock? = null
     private var screenOnWakeLock: PowerManager.WakeLock? = null
     private var callDuration = 0
     private val callDurationHandler = Handler(Looper.getMainLooper())
+    private val endCallHandler = Handler(Looper.getMainLooper())
+    private val endCallRunnable = Runnable { safeFinishAndRemoveTask() }
+    private val contactLookupGeneration = AtomicInteger(0)
     private var dragDownX = 0f
     private var stopAnimation = false
     private var viewsUnderDialpad = arrayListOf<Pair<View, Float>>()
@@ -87,11 +93,20 @@ class CallActivity : SimpleActivity() {
         audioManager.mode = AudioManager.MODE_IN_CALL
         addLockScreenFlags()
         CallManager.addListener(callCallback)
-        updateCallContactInfo(CallManager.getPrimaryCall())
+        displayedCall = CallManager.getPrimaryCall()
+        updateCallContactInfo(displayedCall)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        val primaryCall = CallManager.getPrimaryCall()
+        val state = primaryCall.getStateCompat()
+        val isNewOrRestartedCall = primaryCall != null && (primaryCall != displayedCall || isCallEnded)
+        if (isNewOrRestartedCall && state != Call.STATE_DISCONNECTED && state != Call.STATE_DISCONNECTING) {
+            displayedCall = primaryCall
+            resetCallUiForNewCall()
+            updateCallContactInfo(primaryCall)
+        }
         updateState()
     }
 
@@ -103,6 +118,8 @@ class CallActivity : SimpleActivity() {
     override fun onDestroy() {
         super.onDestroy()
         CallManager.removeListener(callCallback)
+        callDurationHandler.removeCallbacks(updateCallDurationTask)
+        endCallHandler.removeCallbacks(endCallRunnable)
         disableProximitySensor()
 
         if (screenOnWakeLock?.isHeld == true) {
@@ -574,24 +591,29 @@ class CallActivity : SimpleActivity() {
     }
 
     private fun updateOtherPersonsInfo(avatarUri: String?) {
-        if (callContact == null) {
-            return
-        }
+        val currentContact = callContact ?: return
 
         binding.apply {
-            val (name, _, number, numberLabel) = callContact!!
+            val name = currentContact.name
+            val number = currentContact.number
+            val numberLabel = currentContact.numberLabel
             callerNameLabel.text = name.ifEmpty { getString(R.string.unknown_caller) }
             if (number.isNotEmpty() && number != name) {
-                callerNumber.text = number
-
-                if (numberLabel.isNotEmpty()) {
-                    callerNumber.text = "$number - $numberLabel"
+                callerNumber.beVisible()
+                callerNumber.text = if (numberLabel.isNotEmpty()) {
+                    "$number - $numberLabel"
+                } else {
+                    number
                 }
             } else {
                 callerNumber.beGone()
             }
 
             callerAvatar.apply {
+                if (!isFinishing && !isDestroyed) {
+                    Glide.with(this).clear(this)
+                }
+
                 if (avatarUri.isNullOrEmpty()) {
                     val bgColor = getProperPrimaryColor()
                     setBackgroundResource(R.drawable.circle_background)
@@ -600,6 +622,9 @@ class CallActivity : SimpleActivity() {
                     applyColorFilter(bgColor.getContrastColor())
                     background.applyColorFilter(bgColor)
                 } else {
+                    setPadding(0)
+                    clearColorFilter()
+                    background = null
                     if (!isFinishing && !isDestroyed) {
                         Glide.with(this)
                             .load(avatarUri)
@@ -722,15 +747,49 @@ class CallActivity : SimpleActivity() {
     }
 
     private fun updateCallContactInfo(call: Call?) {
+        val lookupId = contactLookupGeneration.incrementAndGet()
         getCallContact(applicationContext, call) { contact ->
-            if (call != CallManager.getPrimaryCall()) {
-                return@getCallContact
-            }
-            callContact = contact
             val avatar = if (!call.isConference()) contact.photoUri else null
             runOnUiThread {
+                if (lookupId != contactLookupGeneration.get() || call != CallManager.getPrimaryCall()) {
+                    return@runOnUiThread
+                }
+                callContact = contact
                 updateOtherPersonsInfo(avatar)
                 checkCalledSIMCard()
+            }
+        }
+    }
+
+    private fun resetCallUiForNewCall() {
+        endCallHandler.removeCallbacks(endCallRunnable)
+        callDurationHandler.removeCallbacks(updateCallDurationTask)
+        isCallEnded = false
+        callDuration = 0
+        callContact = null
+        audioManager.mode = AudioManager.MODE_IN_CALL
+
+        binding.apply {
+            callerNameLabel.text = ""
+            callerNumber.text = ""
+            callerNumber.beGone()
+            callSimId.beGone()
+            callSimImage.beGone()
+            holdStatusLabel.beInvisible()
+            toggleButtonColor(callToggleHold, false)
+            callToggleHold.contentDescription = getString(R.string.hold_call)
+            if (!isFinishing && !isDestroyed) {
+                Glide.with(callerAvatar).clear(callerAvatar)
+            }
+            callerAvatar.setPadding(0)
+            callerAvatar.clearColorFilter()
+            callerAvatar.background = null
+            callerAvatar.setImageDrawable(null)
+            arrayOf(
+                callToggleMicrophone, callToggleSpeaker, callDialpad,
+                callToggleHold, callAdd, callSwap, callMerge, callManage, callEnd
+            ).forEach { button ->
+                setActionButtonEnabled(button = button, enabled = true)
             }
         }
     }
@@ -808,9 +867,8 @@ class CallActivity : SimpleActivity() {
                 disableAllActionButtons()
                 @SuppressLint("SetTextI18n")
                 binding.callStatusLabel.text = "${callDuration.getFormattedDuration()} (${getString(R.string.call_ended)})"
-                Handler(mainLooper).postDelayed(3000) {
-                    safeFinishAndRemoveTask()
-                }
+                endCallHandler.removeCallbacks(endCallRunnable)
+                endCallHandler.postDelayed(endCallRunnable, END_CALL_FINISH_DELAY_MS)
             } else {
                 disableAllActionButtons()
                 binding.callStatusLabel.text = getString(R.string.call_ended)
@@ -841,10 +899,13 @@ class CallActivity : SimpleActivity() {
         }
 
         override fun onPrimaryCallChanged(call: Call) {
-            isPhoneAccountPickerShown = false
-            callDurationHandler.removeCallbacks(updateCallDurationTask)
-            updateCallContactInfo(call)
-            updateState()
+            runOnUiThread {
+                isPhoneAccountPickerShown = false
+                displayedCall = call
+                resetCallUiForNewCall()
+                updateCallContactInfo(call)
+                updateState()
+            }
         }
     }
 
